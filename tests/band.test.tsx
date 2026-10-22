@@ -328,6 +328,75 @@ test('the ledger is written on Windows, where there is no mkdir', async ($, on) 
   expect(written[1]?.endsWith('C:/Users/u/.config/ponytail/band/board.html')).toBe(true)
 })
 
+// Fires only session.start and turn.complete: no classic.UserPromptSubmit, which cc-plugin-sec-default skips.
+const derivedTranscript = async (
+  $: Parameters<Parameters<typeof test>[1]>[0],
+  on: Parameters<Parameters<typeof test>[1]>[1],
+  root: string,
+  session: string,
+  transcript: string,
+  env: Record<string, string>,
+  sessionRoot = root,
+) => {
+  mock.clock(on)
+  mock.store(on)
+  const grepped: string[] = []
+  on('env.get', ($, e) => ({ value: env[e.name] }))
+  on('session.repo', () => ({ value: { root } }) as never)
+  on('session.root', () => ({ value: sessionRoot }))
+  on('session.id', () => ({ value: session }))
+  on('session.turns', () => ({ value: 1 }))
+  on('session.usage', () => ({ value: { startedAt: 0, cost: { usd: 0.5 } } }) as never)
+  on('process.run', ($, e) => {
+    if (e.argv[0] !== 'grep') return { value: { exitCode: 1, stdout: '', stderr: '' } } as never
+    const path = String(e.argv.at(-1))
+    grepped.push(path)
+    if (path !== transcript) return { value: { exitCode: 1, stdout: '', stderr: '' } } as never
+    const stdout = e.argv[1] === '-F'
+      ? `${JSON.stringify({ type: 'custom-title', customTitle: 'Sidebar name' })}\n`
+      : '"model":"claude-haiku-5-5"\n'
+    return { value: { exitCode: 0, stdout, stderr: '' } } as never
+  })
+  on('fs.read', () => ({ deny: 'missing' }) as never)
+  on('fs.list', () => ({ value: [] }))
+  const csv: string[] = []
+  on('fs.write', ($, e) => {
+    if (e.path.replaceAll('\\', '/').endsWith('.csv')) csv.push(e.text)
+    return { value: undefined }
+  })
+  on('session.start', ($, e) => ({ cwd: e.cwd }))
+  on('turn.complete', () => ({ text: '' }))
+  await $.session.start({ cwd: root, surface: null } as never)
+  await $.turn.complete({ answer: '', durationMs: 1000 } as never)
+  return { grepped, task: tasksFrom(csv[0] ?? '')[0] }
+}
+
+test('a turn with no classic hook reads the model and the sidebar name from the derived transcript', async ($, on) => {
+  const transcript = '/home/u/.claude/projects/-home-u-my-repo/abc-123.jsonl'
+  const { grepped, task } = await derivedTranscript($, on, '/home/u/my.repo', 'abc-123', transcript, { HOME: '/home/u' })
+  expect(grepped).toEqual([transcript, transcript])
+  expect(task?.model).toBe('claude-haiku-5-5')
+  expect(task?.name).toBe('Sidebar name')
+})
+
+test('a Windows project root is sanitized into the Claude projects folder', async ($, on) => {
+  const transcript = 'C:\\Users\\a\\.claude/projects/C--Users-a-Dev-shop/s2.jsonl'
+  const { grepped, task } = await derivedTranscript($, on, 'C:\\Users\\a\\Dev\\shop', 's2', transcript, {
+    CLAUDE_CONFIG_DIR: 'C:\\Users\\a\\.claude',
+    HOME: 'C:\\Users\\a',
+  })
+  expect(grepped).toEqual([transcript, transcript])
+  expect(task?.model).toBe('claude-haiku-5-5')
+  expect(task?.name).toBe('Sidebar name')
+})
+
+test('an empty session root leaves no transcript, so the model stays empty', async ($, on) => {
+  const { grepped, task } = await derivedTranscript($, on, '/home/u/my.repo', 'abc-123', '', { HOME: '/home/u' }, '')
+  expect(grepped).toEqual([])
+  expect(task?.model).toBe('')
+  expect(task?.name).toBe('')
+})
+
 test('without HOME (Windows) the band reads its flags under USERPROFILE', async ($, on) => {
   mock.clock(on)
   mock.store(on)

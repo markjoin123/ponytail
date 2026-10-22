@@ -85,6 +85,12 @@ const base = (path: string) => path.replace(/\/+$/, '').split('/').pop() ?? path
 const home = async ($: EngineInterface) => (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'))
 const claudeDir = async ($: EngineInterface) => (await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${await home($)}/.claude`
 
+// shortcut: Claude Code's folder rule (every non-alphanumeric as "-"); a name past 200 characters gets a hash, so that session keeps no title.
+async function transcriptOf($: EngineInterface, session: string): Promise<string> {
+  const root = await $.session.root().catch(() => '')
+  return root === '' ? '' : `${await claudeDir($)}/projects/${root.replace(/[^a-zA-Z0-9]/g, '-')}/${session}.jsonl`
+}
+
 // `/ponytail band` (the mode tracker) leaves "off" here to hide the band. Absent flag = shown.
 async function bandHidden($: EngineInterface): Promise<boolean> {
   try {
@@ -189,11 +195,13 @@ async function start($: EngineInterface): Promise<Map<string, string>> {
   const repo = await $.session.repo().catch(() => null)
   const project = base(repo?.root ?? (await $.session.cwd()))
   const session = await $.session.id()
+  // classic.UserPromptSubmit is skipped when cc-plugin-sec-default sits outermost, so the path is derived here.
+  const transcript = await transcriptOf($, session)
   // The cost so far is the baseline for the last turn's own cost.
   const usage = await $.session.usage().catch(() => undefined)
   const csv = usage ? await $.fs.read(ledgerFile(await ledgerDir($), project)).catch(() => '') : ''
   const key = usage ? taskKey(session, usage.startedAt) : ''
-  await update($, band, b => resume({ ...EMPTY, ...b, level, details, project, session, cost: usage?.cost?.usd ?? b.cost }, csv, key))
+  await update($, band, b => resume({ ...EMPTY, ...b, level, details, project, session, transcript, cost: usage?.cost?.usd ?? b.cost }, csv, key))
   return grep?.exitCode === 0 ? parseDefs(grep.stdout) : new Map()
 }
 
@@ -220,12 +228,6 @@ export const register: Register = (on, options) => {
   // /clear starts a new task: the counters start over, the cost baseline stays.
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear') await update($, band, b => ({ ...EMPTY, ...b, ...TASK }))
-    return next(e)
-  }).catch(($, e, next) => next(e))
-
-  // Only the classic hook input carries the transcript path, which holds the sidebar name.
-  on('classic.UserPromptSubmit', async ($, e, next) => {
-    await update($, band, b => (b.transcript === e.transcript_path ? b : { ...EMPTY, ...b, transcript: e.transcript_path }))
     return next(e)
   }).catch(($, e, next) => next(e))
 
